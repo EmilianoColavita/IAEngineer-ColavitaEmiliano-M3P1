@@ -1,0 +1,21 @@
+# Credenciales: NUNCA al repo
+.env
+
+# Entorno y caches de Python
+.venv/
+__pycache__/
+*.pyc
+
+# Índice persistido de Chroma: lo genera la ingesta (python -m ingest.ingest)
+data/index/
+
+# Bases SQLite (tickets y checkpoints): se generan por script, no se versionan
+data/*.db
+data/*.db-*
+
+# Enunciado del curso (queda fuera del repo)
+M3P1.md
+
+# Editor / herramientas locales
+.vscode/
+.claude/

@@ -1,0 +1,98 @@
+# Nubbix Desk — Proyecto Integrador Módulo 3 (curso AI Engineer)
+
+## Quién soy y cómo quiero que me ayudes
+
+Soy Emiliano, desarrollador junior en IA (vengo de desarrollo web/backend). Este es el **tercer
+trabajo entregable** del curso de AI Engineer (M1P1: Nubbix Triage; M2P1: Nubbix Assist, RAG). El
+objetivo es que yo aprenda a construirlo.
+
+Reglas de trabajo (importantes):
+
+- Antes de escribir código, explicame el concepto y los criterios.
+- Cuando revises, señalá errores y mejoras explicando el **por qué**.
+- Dame pistas antes que soluciones. Preguntas para pensar son bienvenidas.
+- Respondé en español rioplatense.
+- Avanzamos **paso a paso, una fase a la vez**. No adelantes fases futuras salvo que te pregunte.
+- **Al empezar cada fase**, antes de escribir código: explicame de qué trata la fase y presentame
+  el plan (qué archivos, qué decisiones, cómo se prueba). Esperá mi OK para codear. Al terminarla,
+  resumí qué se hizo en cada archivo y cómo se verificó.
+- Si consultás algo de una API/SDK que pudo haber cambiado (modelos, precios, firmas del SDK),
+  verificalo en la documentación oficial en vez de asumirlo.
+- **Los commits y los push los hago yo, siempre.** Al cerrar una fase, sugerime qué incluir y un
+  mensaje de commit, pero no ejecutes `git commit` ni `git push`.
+- `.env.example` + `requirements.txt`. Nunca credenciales en el código ni en el repo.
+
+El enunciado completo está en `M3P1.md` (raíz del repo, **fuera de git**).
+
+Referencia de clase: `..\..\M3\orbitair-m3-clase\` (track OrbitAir). Sirve para alinear técnicas y
+APIs con lo visto en clase (C1 loop a mano, C2 LangGraph, C3 multiagente, C4 MCP, C5 Langfuse y
+evals), **no para copiar**: el dominio y el corpus son otros.
+
+## Qué hay que construir
+
+**Nubbix Desk**: mesa de ayuda interna multi-agente. Un **orquestador** clasifica la intención
+(HR / IT / Finance, o fuera de alcance) y deriva a **especialistas** que responden con el RAG del M2
+(filtrado por su dominio) y con herramientas sobre una **base de tickets** expuestas por un **server
+MCP propio**. Todo sobre LangGraph y trazado en Langfuse. Se evalúan **trayectorias**: routing
+accuracy y éxito end-to-end, con pasos y costo por consulta.
+
+Salida mínima por consulta:
+
+```json
+{"query": "...", "route": ["IT"], "answer": "...", "tools_used": ["get_ticket_status"],
+ "steps": 2, "stop_reason": "respuesta", "cost_usd": 0.0012, "trace_id": "..."}
+```
+
+Entregables: `agents/handwritten_agent.py` (loop sin framework), grafo LangGraph (`agents/` + `src/`)
+con estado tipado, checkpointer y presupuesto de pasos/costo, `mcp_server/` (≥2 tools: crear ticket y
+consultar estado, validando entradas), Langfuse, `evals/dataset.jsonl` (≥25 consultas con ruta
+esperada), `evals/runner.py`, `prompts/*.yaml` (router separado de los de respuesta), README con
+diagrama, decisiones y resultados. Bonus: human-in-the-loop antes de crear un ticket. Extra credit:
+especialistas en paralelo, memoria de conversación, agente escalador.
+
+## Decisiones tomadas (plan aprobado)
+
+- Stack: Python 3.12, venv + pip, OpenAI (`gpt-5.4-mini` para agentes y router, Responses API con
+  function calling y structured outputs; `text-embedding-3-small`). Precios verificados 2026-12-18:
+  gpt-5.4-mini 0.75 / 0.075 cacheado / 4.50 por 1M tokens; embeddings 0.02 por 1M.
+- Versiones fijadas (verificadas en PyPI 2026-12-18): openai 3.73.0, langgraph 1.3.4,
+  langgraph-checkpoint-sqlite 3.2.0, mcp 2.3.0 (`MCPServer` + `Client`), langfuse **5.3.0**
+  (la clase usó 4.x: verificar la API en la fase 7), chromadb 1.5.9.
+- RAG reusado del M2 copiando el código (repo autocontenido): chunking `section`, búsqueda híbrida
+  (vector + BM25 con RRF). Cada especialista busca **solo en su documento** (filtro por `source`
+  en el código: permiso mínimo en el código, no en el prompt).
+- La identidad del empleado entra por CLI (`--email`) y la inyecta el código en las tools: el LLM
+  nunca elige de quién es un ticket.
+- Router: salida estructurada `{domains: [...], action: none|create_ticket|ticket_status}`,
+  validada por código antes de usarla. Consultas de estado sin dominio → IT.
+- Server MCP por stdio como proceso separado; valida formato `TICK-XXXXXX`, email, categoría,
+  largo de descripción y que el ticket sea del empleado; errores tipados (NOT_FOUND /
+  INVALID_INPUT / INTERNAL). Esquema extendido con `created_at`, `updated_at`.
+- Stopping rules en código: máx. pasos, llamada repetida, presupuesto de costo, timeout;
+  `stop_reason` explícito en la salida.
+- El agente a mano (un agente con todas las tools) es el **baseline** para justificar el grafo con
+  datos (routing, éxito, pasos, costo, latencia).
+- Langfuse Cloud (la entrega pide invitación o export de trazas).
+
+## Plan por fases
+
+0. Setup: estructura, venv, dependencias, port del M2, ingesta. ✅
+1. Base de tickets + seed + tools de dominio (Python directo). Borrador del dataset.
+2. Agente a mano: tool calling, stopping rules, triage de errores. Tests sin API.
+3. Migración a LangGraph (estado tipado, checkpointer). Misma trayectoria.
+4. Orquestador + especialistas (router YAML, validación, permisos mínimos, Send, síntesis).
+5. Server MCP (proceso separado) + cliente; reemplaza las tools directas. Pruebas de ataque.
+6. Human-in-the-loop con `interrupt`.
+7. Langfuse.
+8. Dataset (~35) + runner: routing, éxito e2e, pasos, costo; baseline vs grafo.
+9. README, diagrama, `docs/ai-usage.md`, prueba desde clon limpio.
+
+## Estado actual
+
+**Fase 0 (2026-12-18):** estructura de carpetas (`agents/`, `mcp_server/`, `src/`, `ingest/`,
+`evals/`, `prompts/`, `scripts/`, `docs/`, `data/corpus/`), venv con Python 3.12, `requirements.txt`
+con versiones fijadas, `.env.example`, `.gitignore` (`.env`, `data/index/`, `data/*.db`, `M3P1.md`).
+Portado del M2 sin cambios: `ingest/` (chunking + ingesta), `src/` (`embeddings`, `vectorstore`,
+`bm25`, `retriever`, `prompts`, `console`) y los checks `check_chunking`, `check_vectorstore`,
+`check_retrieval` (sin las métricas de evals del M2). Checks OK. Ingesta: `python -m ingest.ingest
+--strategy section` (18 chunks).
