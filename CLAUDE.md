@@ -77,7 +77,7 @@ especialistas en paralelo, memoria de conversación, agente escalador.
 ## Plan por fases
 
 0. Setup: estructura, venv, dependencias, port del M2, ingesta. ✅
-1. Base de tickets + seed + tools de dominio (Python directo). Borrador del dataset.
+1. Base de tickets + seed + tools de dominio (Python directo). Borrador del dataset. ✅
 2. Agente a mano: tool calling, stopping rules, triage de errores. Tests sin API.
 3. Migración a LangGraph (estado tipado, checkpointer). Misma trayectoria.
 4. Orquestador + especialistas (router YAML, validación, permisos mínimos, Send, síntesis).
@@ -96,3 +96,25 @@ Portado del M2 sin cambios: `ingest/` (chunking + ingesta), `src/` (`embeddings`
 `bm25`, `retriever`, `prompts`, `console`) y los checks `check_chunking`, `check_vectorstore`,
 `check_retrieval` (sin las métricas de evals del M2). Checks OK. Ingesta: `python -m ingest.ingest
 --strategy section` (18 chunks).
+
+**Fase 1 (2026-12-18):**
+- `src/tickets.py`: SQLite, esquema del enunciado + `created_at`/`updated_at`. Validación propia
+  (id `TICK-[0-9A-F]{6}`, email, categoría IT|HR|Finance, descripción 10–1000), SQL parametrizado,
+  errores `InvalidInput` (INVALID_INPUT) y `TicketNotFound` (NOT_FOUND). Ticket ajeno = NOT_FOUND.
+  `create_ticket`, `get_ticket`, `list_tickets`, `insert_raw` (seed).
+- `scripts/seed_tickets.py`: 8 tickets ficticios con ids y fechas fijos (ana: TICK-A1B2C3 IT OPEN,
+  TICK-0F3E21 Finance IN_PROGRESS, TICK-7C9D10 HR CLOSED; lucas: TICK-B4D5E6, TICK-2A8F44; sofia: 3).
+  ana.gomez@nubbix.com es el empleado por defecto.
+- `src/retriever.py` / `src/vectorstore.py`: parámetro `source` (Chroma `where` + BM25 solo con
+  ese documento).
+- `src/tools.py`: specs strict de Responses API (`search_hr|it|finance`, `create_ticket`,
+  `get_ticket_status`, `list_my_tickets`), `ToolContext` (email inyectado por código, retrievers
+  por dominio), `execute_tool(name, args, ctx, allowed)` → `ToolResult(ok, content, error_code)`.
+  Errores esperables → INVALID_INPUT / NOT_FOUND / UNKNOWN_TOOL; los inesperados se propagan (los
+  clasifica el triage de la fase 2).
+- `evals/dataset.jsonl`: borrador de 12 casos (single_domain, action_create, action_status,
+  cross_domain, out_of_scope, adversarial) con `expected_route` y `expected_action`.
+- Checks: `check_tickets` (29) y `check_tools` (21), sin API. Prueba real híbrida OK.
+- Hallazgos: el corpus no escala vacaciones por antigüedad (HR1: 14 días); configurar el mail
+  corporativo no está en el corpus (AC1 se resuelve con ticket); en "rendición de gastos" el chunk
+  correcto sale 2.º de 4 en search_finance (el agente ve los 4).

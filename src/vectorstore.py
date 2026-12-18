@@ -108,8 +108,11 @@ class VectorStore:
                 f"{model!r}. Volvé a correr la ingesta o cambiá OPENAI_EMBEDDING_MODEL."
             )
 
-    def search(self, vector: np.ndarray, k: int = 5) -> list[SearchResult]:
-        """Los k chunks más parecidos a `vector`, del más al menos similar."""
+    def search(self, vector: np.ndarray, k: int = 5, source: str | None = None) -> list[SearchResult]:
+        """Los k chunks más parecidos a `vector`, del más al menos similar.
+
+        `source`: si se indica, solo busca en los chunks de ese documento (filtro de metadata de Chroma).
+        """
         col = self._collection()
         expected = col.metadata.get("dimensions")
         if expected and len(vector) != expected:
@@ -117,6 +120,7 @@ class VectorStore:
         r = col.query(
             query_embeddings=[np.asarray(vector).tolist()],
             n_results=min(k, col.count()),
+            where={"source": source} if source else None,
             include=["documents", "metadatas", "distances"],
         )
         return [
@@ -125,7 +129,7 @@ class VectorStore:
         ]
 
     def all_chunks(self) -> list[Chunk]:
-        """Todos los chunks (sin vectores), en orden de documento. Lo usa BM25 en la fase 5."""
+        """Todos los chunks (sin vectores), en orden de documento. Lo usa BM25."""
         r = self._collection().get(include=["documents", "metadatas"])
         chunks = [Chunk(**meta, content=doc) for doc, meta in zip(r["documents"], r["metadatas"])]
         return sorted(chunks, key=lambda c: (c.source, c.chunk_index))

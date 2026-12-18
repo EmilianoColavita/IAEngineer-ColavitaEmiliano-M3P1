@@ -43,12 +43,20 @@ def rrf(rankings: list[list[str]], k: int = K_RRF) -> list[tuple[str, float]]:
 
 
 class Retriever:
-    def __init__(self, index: str = "section"):
+    def __init__(self, index: str = "section", source: str | None = None):
+        """`source`: restringe TODA búsqueda a un documento (ej. "hr_policies.md").
+
+        Es el permiso mínimo de cada especialista en Nubbix Desk: el filtro lo aplica el código
+        (en Chroma y en BM25), no el prompt, así que ninguna consulta puede leer otro dominio.
+        """
         self.index = index
+        self.source = source
         self.store = VectorStore(index)
         self.model = embedding_model()
         self.store.check_model(self.model)  # nunca consultar con otro modelo que el del índice
-        chunks = self.store.all_chunks()
+        chunks = [c for c in self.store.all_chunks() if source is None or c.source == source]
+        if not chunks:
+            raise ValueError(f"El índice '{index}' no tiene chunks del documento {source!r}")
         self.by_id = {c.chunk_id: c for c in chunks}
         self.bm25 = BM25([c.chunk_id for c in chunks], [c.content for c in chunks])
         self.embedding_tokens = 0  # tokens gastados embeddeando preguntas (para el costo)
@@ -68,7 +76,8 @@ class Retriever:
         vec_hits: dict[str, float] = {}
         if mode in ("vector", "hybrid"):
             v = vector if vector is not None else self.embed_query(question)
-            vec_hits = {r.chunk.chunk_id: r.score for r in self.store.search(v, k=n)}
+            vec_hits = {r.chunk.chunk_id: r.score for r in self.store.search(v, k=n, source=self.source)
+                        if r.chunk.chunk_id in self.by_id}  # defensa extra: nunca otro documento
         bm25_hits: dict[str, float] = {}
         if mode in ("bm25", "hybrid"):
             bm25_hits = dict(self.bm25.search(question, k=n))
