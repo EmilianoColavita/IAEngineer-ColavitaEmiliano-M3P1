@@ -37,6 +37,11 @@ BACKOFF_MAX_S = 20.0
 _sleep = time.sleep            # los checks lo reemplazan para no esperar de verdad
 
 
+def _log(message: str) -> None:
+    """Avisos operativos (backoff) por stderr. Los checks lo silencian: ahí los errores son simulados."""
+    print(message, file=sys.stderr)
+
+
 class ProviderError(Exception):
     """Error que NO tiene sentido reintentar (key inválida, sin saldo, request mal armado)."""
 
@@ -173,8 +178,7 @@ def call_with_backoff(model: ChatModel, instructions: str, input_items: list[dic
             if retry_number == MAX_API_RETRIES:
                 raise
             delay = backoff_delay(retry_number, e.retry_after)
-            print(f"[backoff] {e} → reintento {retry_number + 1}/{MAX_API_RETRIES} en {delay:.1f}s",
-                  file=sys.stderr)
+            _log(f"[backoff] {e} → reintento {retry_number + 1}/{MAX_API_RETRIES} en {delay:.1f}s")
             _sleep(delay)
     raise AssertionError("inalcanzable")
 

@@ -21,6 +21,8 @@ Reglas de trabajo (importantes):
 - **Los commits y los push los hago yo, siempre.** Al cerrar una fase, sugerime qué incluir y un
   mensaje de commit, pero no ejecutes `git commit` ni `git push`.
 - `.env.example` + `requirements.txt`. Nunca credenciales en el código ni en el repo.
+- **Bitácora:** al cerrar cada fase, agregá a `docs/bitacora.md` una descripción breve y en
+  lenguaje simple de cada paso ("en este paso hicimos que cuando llega X, pasa Y, porque Z").
 
 El enunciado completo está en `M3P1.md` (raíz del repo, **fuera de git**).
 
@@ -79,7 +81,7 @@ especialistas en paralelo, memoria de conversación, agente escalador.
 0. Setup: estructura, venv, dependencias, port del M2, ingesta. ✅
 1. Base de tickets + seed + tools de dominio (Python directo). Borrador del dataset. ✅
 2. Agente a mano: tool calling, stopping rules, triage de errores. Tests sin API. ✅
-3. Migración a LangGraph (estado tipado, checkpointer). Misma trayectoria.
+3. Migración a LangGraph (estado tipado, checkpointer). Misma trayectoria. ✅
 4. Orquestador + especialistas (router YAML, validación, permisos mínimos, Send, síntesis).
 5. Server MCP (proceso separado) + cliente; reemplaza las tools directas. Pruebas de ataque.
 6. Human-in-the-loop con `interrupt`.
@@ -146,3 +148,22 @@ Portado del M2 sin cambios: `ingest/` (chunking + ingesta), `src/` (`embeddings`
   en 9/12: ST2 (list_my_tickets no da dominio), ADV1 (NOT_FOUND no suma ruta), ADV2 (se negó sin
   tools). Ninguna stopping rule se disparó con consultas normales: los cortes solo se ven en los
   checks guionados. AC1 creó un ticket real → re-correr el seed después de cada corrida.
+
+**Fase 3 (2026-12-20):**
+- `agents/handwritten_agent.py`: se extrajeron `run_tool_calls` (→ `ToolRound`) y `closing_answer`
+  para reusarlos desde el grafo; `AgentResult.thread_id`.
+- `src/checkpoints.py`: `open_checkpointer(path)` → `SqliteSaver` en `data/checkpoints.db`
+  (`check_same_thread=False`).
+- `agents/graph_agent.py`: `AgentState` (TypedDict; `items` y `steps` con reducer `operator.add`;
+  `pending` con las tool calls entre agent y tools; `seen_calls`, `llm_cost_usd`, `embedding_tokens`
+  como delta del ToolContext, `stop_reason`, `answer`, `error`). Nodos `guard`, `agent`, `tools`,
+  `closing`; aristas condicionales `after_guard/after_agent/after_tools`. `GraphAgent.run(query,
+  email, ctx, thread_id)`, `resume(thread_id)`, `path(thread_id)` (de `get_state_history`),
+  `mermaid()`. Reloj de pared (`time.time`) porque el estado persiste entre procesos.
+  `recursion_limit=50` como red bajo StopRules. El ToolContext no va al estado (cache por email).
+- `scripts/check_graph.py`: 23 checks sin API — 14 guiones idénticos mano vs grafo, recorrido,
+  estado leído por otra instancia, caída simulada (BaseException en tools) + `resume()` sin repetir
+  la llamada al LLM. Cierra las conexiones SQLite (Windows no borra archivos abiertos).
+- `scripts/demo_checkpoints.py`: consulta real + recorrido + `docs/grafo_agente.md` (Mermaid).
+- Corrida real 12 casos → `evals/results/fase3_graph_borrador.json`: 12/12 misma trayectoria que
+  fase 2 (tools, pasos, stop_reason, ruta), USD 0.0240 vs 0.0241.

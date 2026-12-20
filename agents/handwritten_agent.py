@@ -121,6 +121,7 @@ class AgentResult:
     latency_s: float
     error: str | None = None
     trace_id: str | None = None     # lo completa Langfuse (fase 7)
+    thread_id: str | None = None    # solo el grafo: la conversación en el checkpointer
 
     @property
     def cost_usd(self) -> float:
@@ -134,6 +135,7 @@ class AgentResult:
 
     def to_dict(self) -> dict:
         return {**self.to_output(), "employee_email": self.employee_email, "error": self.error,
+                "thread_id": self.thread_id,
                 "llm_cost_usd": self.llm_cost_usd, "embedding_cost_usd": self.embedding_cost_usd,
                 "trajectory": [asdict(s) for s in self.steps]}
 
@@ -161,6 +163,72 @@ def _call_key(call: ToolCall) -> str:
 def _step_trace(number: int, step: LLMStep, tool_calls: list[ToolTrace], closing: bool = False) -> StepTrace:
     return StepTrace(number, step.text, tool_calls, step.input_tokens, step.cached_input_tokens,
                      step.output_tokens, step.cost_usd, step.latency_s, step.api_retries, closing)
+
+
+@dataclass
+class ToolRound:
+    """Lo que dejó ejecutar las tool calls de UN paso."""
+    traces: list[ToolTrace]
+    outputs: list[dict]             # function_call_output para reenviar al modelo (uno por call_id)
+    stop_reason: str | None = None  # "llamada_repetida" | "error_duro" | None
+    error: str | None = None
+
+
+def run_tool_calls(calls: list[ToolCall], ctx: ToolContext, allowed: set[str], seen: set[str],
+                   stop_on_repeat: bool = True) -> ToolRound:
+    """Ejecuta las tool calls de un paso con triage y detección de repetidas. `seen` se actualiza.
+
+    Cada call_id recibe SIEMPRE un function_call_output (aunque no se ejecute): la API rechaza un
+    historial con una llamada sin su resultado.
+    """
+    rnd = ToolRound([], [])
+    for call in calls:
+        args = call.arguments if call.arguments is not None else call.raw_arguments
+        if rnd.stop_reason:  # ya se decidió cortar en esta vuelta: el resto no se ejecuta
+            rnd.traces.append(ToolTrace(call.name, args, "no_ejecutada"))
+            rnd.outputs.append(function_output(call.call_id, NOT_EXECUTED))
+            continue
+        key = _call_key(call)
+        if stop_on_repeat and key in seen:
+            rnd.stop_reason = "llamada_repetida"
+            rnd.traces.append(ToolTrace(call.name, args, "repetida"))
+            rnd.outputs.append(function_output(call.call_id, NOT_EXECUTED))
+            continue
+        seen.add(key)
+
+        if call.arguments is None:  # JSON roto: recuperable, el modelo puede reintentar bien
+            outcome = errors.ToolOutcome(errors.RECOVERABLE, ToolResult.failure(
+                "INVALID_INPUT", "Los argumentos no son un JSON válido."), 0)
+        else:
+            outcome = errors.run_with_triage(lambda c=call: execute_tool(c.name, c.arguments, ctx, allowed=allowed))
+
+        if outcome.kind == errors.HARD:
+            rnd.stop_reason, rnd.error = "error_duro", f"{call.name}: {outcome.error}"
+            rnd.traces.append(ToolTrace(call.name, args, errors.HARD, None, outcome.attempts, outcome.error))
+            rnd.outputs.append(function_output(call.call_id, NOT_EXECUTED))
+            continue
+        r = outcome.result
+        rnd.traces.append(ToolTrace(call.name, args, outcome.kind, r.error_code, outcome.attempts, None, r.content))
+        rnd.outputs.append(function_output(call.call_id, r.content))
+    return rnd
+
+
+def closing_answer(model: ChatModel, system: str, items: list[dict], tool_specs: list[dict],
+                   stop_reason: str) -> tuple[LLMStep | None, str, str | None]:
+    """Cómo se responde cuando el loop NO terminó solo. Devuelve (llamada de cierre o None, respuesta, error).
+
+    - error_duro: mensaje fijo de derivación, sin volver a llamar al modelo.
+    - una stopping rule: UNA llamada más, sin tools, para responder con lo que ya se sabe.
+    """
+    if stop_reason == "error_duro":
+        return None, ESCALATION, None
+    closing_items = items + [user_message(CLOSING.format(motivo=_MOTIVOS[stop_reason]))]
+    try:
+        step = call_with_backoff(model, system, closing_items, tool_specs,
+                                 max_output_tokens=CLOSING_MAX_OUTPUT_TOKENS, tool_choice="none")
+    except ProviderError as e:
+        return None, ESCALATION, f"LLM (cierre): {e}"
+    return step, step.text, None
 
 
 class HandwrittenAgent:
@@ -209,53 +277,20 @@ class HandwrittenAgent:
                 break
 
             # 3. actuar y observar (con triage y detección de llamadas repetidas)
-            traces: list[ToolTrace] = []
-            for call in step.tool_calls:
-                args = call.arguments if call.arguments is not None else call.raw_arguments
-                if stop_reason:  # ya se decidió cortar en esta vuelta: el resto no se ejecuta
-                    traces.append(ToolTrace(call.name, args, "no_ejecutada"))
-                    items.append(function_output(call.call_id, NOT_EXECUTED))
-                    continue
-                key = _call_key(call)
-                if self.rules.stop_on_repeat and key in seen:
-                    stop_reason = "llamada_repetida"
-                    traces.append(ToolTrace(call.name, args, "repetida"))
-                    items.append(function_output(call.call_id, NOT_EXECUTED))
-                    continue
-                seen.add(key)
-
-                if call.arguments is None:  # JSON roto: recuperable, el modelo puede reintentar bien
-                    outcome = errors.ToolOutcome(errors.RECOVERABLE, ToolResult.failure(
-                        "INVALID_INPUT", "Los argumentos no son un JSON válido."), 0)
-                else:
-                    outcome = errors.run_with_triage(
-                        lambda c=call: execute_tool(c.name, c.arguments, ctx, allowed=set(self.tools)))
-
-                if outcome.kind == errors.HARD:
-                    stop_reason, error = "error_duro", f"{call.name}: {outcome.error}"
-                    traces.append(ToolTrace(call.name, args, errors.HARD, None, outcome.attempts, outcome.error))
-                    items.append(function_output(call.call_id, NOT_EXECUTED))
-                    continue
-                r = outcome.result
-                traces.append(ToolTrace(call.name, args, outcome.kind, r.error_code, outcome.attempts, None, r.content))
-                items.append(function_output(call.call_id, r.content))
-
-            steps.append(_step_trace(len(steps) + 1, step, traces))
-            all_tools += traces
+            rnd = run_tool_calls(step.tool_calls, ctx, set(self.tools), seen, self.rules.stop_on_repeat)
+            items += rnd.outputs
+            steps.append(_step_trace(len(steps) + 1, step, rnd.traces))
+            all_tools += rnd.traces
+            stop_reason, error = rnd.stop_reason, rnd.error
 
         # 4. cierre según cómo terminó
-        if stop_reason == "error_duro":
-            answer = ESCALATION
-        elif stop_reason != "respuesta":
-            closing_items = items + [user_message(CLOSING.format(motivo=_MOTIVOS[stop_reason]))]
-            try:
-                step = call_with_backoff(self.model, self.prompt.render_system(), closing_items, self.tool_specs,
-                                         max_output_tokens=CLOSING_MAX_OUTPUT_TOKENS, tool_choice="none")
-                usage.add(step)
-                steps.append(_step_trace(len(steps) + 1, step, [], closing=True))
-                answer = step.text
-            except ProviderError as e:
-                answer, error = ESCALATION, f"LLM (cierre): {e}"
+        if stop_reason != "respuesta":
+            closing, answer, closing_error = closing_answer(self.model, self.prompt.render_system(), items,
+                                                            self.tool_specs, stop_reason)
+            error = error or closing_error
+            if closing:
+                usage.add(closing)
+                steps.append(_step_trace(len(steps) + 1, closing, [], closing=True))
 
         return AgentResult(
             query=query, employee_email=ctx.employee_email, answer=answer.strip(), stop_reason=stop_reason,

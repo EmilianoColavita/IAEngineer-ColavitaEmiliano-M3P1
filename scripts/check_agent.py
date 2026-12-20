@@ -20,6 +20,7 @@ from src.tools import ToolContext
 
 _fallas = 0
 llm._sleep = lambda s: None  # el backoff no espera de verdad
+llm._log = lambda m: None    # los 429/503 son simulados: no ensuciar la salida con avisos
 
 
 def check(cond: bool, msg: str) -> None:
