@@ -78,7 +78,7 @@ especialistas en paralelo, memoria de conversación, agente escalador.
 
 0. Setup: estructura, venv, dependencias, port del M2, ingesta. ✅
 1. Base de tickets + seed + tools de dominio (Python directo). Borrador del dataset. ✅
-2. Agente a mano: tool calling, stopping rules, triage de errores. Tests sin API.
+2. Agente a mano: tool calling, stopping rules, triage de errores. Tests sin API. ✅
 3. Migración a LangGraph (estado tipado, checkpointer). Misma trayectoria.
 4. Orquestador + especialistas (router YAML, validación, permisos mínimos, Send, síntesis).
 5. Server MCP (proceso separado) + cliente; reemplaza las tools directas. Pruebas de ataque.
@@ -118,3 +118,31 @@ Portado del M2 sin cambios: `ingest/` (chunking + ingesta), `src/` (`embeddings`
 - Hallazgos: el corpus no escala vacaciones por antigüedad (HR1: 14 días); configurar el mail
   corporativo no está en el corpus (AC1 se resuelve con ticket); en "rendición de gastos" el chunk
   correcto sale 2.º de 4 en search_finance (el agente ve los 4).
+
+**Fase 2 (2026-12-18):**
+- `src/llm.py`: `ChatModel` (interfaz; los tests inyectan un modelo guionado) y `OpenAIChatModel`
+  (Responses API: `instructions` + `input` items + `tools`, temperature 0, `tool_choice="none"` para
+  el cierre). `LLMStep` (texto, `ToolCall`s con args parseados o None si JSON roto, `output_items`
+  como dicts serializables, tokens, costo). `call_with_backoff` (2 reintentos, Retry-After, jitter),
+  `RetryableError` / `ProviderError`, `Usage`. Formato verificado en la guía oficial de function
+  calling: se reenvían todos los items de `output` + un `function_call_output` por `call_id`.
+- `src/pricing.py`: precios por modelo (gpt-5.4-mini 0.75/0.075/4.50), acepta snapshots
+  (`gpt-5.4-mini-2026-03-17`); modelo sin precio = KeyError (no costo 0 silencioso).
+- `src/errors.py`: triage `classify` (transitorio: RetryableError, 429 salvo insufficient_quota,
+  conexión, 5xx, TimeoutError, sqlite locked; duro: el resto) + `run_with_triage` (2 reintentos).
+  Los recuperables (INVALID_INPUT, NOT_FOUND, UNKNOWN_TOOL) no son excepciones: vuelven al modelo.
+- `prompts/agent_v1.yaml`: agente único con todas las tools (citar chunk_id, ticket solo si se pide,
+  no actuar a nombre de otro, fuera de alcance sin tools).
+- `agents/handwritten_agent.py`: `StopRules` (max_steps 6, max_cost_usd 0.02, timeout 60 s,
+  stop_on_repeat), loop ReAct, cierre sin tools tras un corte, `ESCALATION` fija en error_duro.
+  `AgentResult.to_output()` = formato del enunciado (+ latency_s); `to_dict()` con trayectoria.
+  `route` implícita = dominios de búsquedas ok + categoría del ticket creado/consultado. CLI
+  `python -m agents.handwritten_agent "q" [--email] [-v]`.
+- `scripts/check_agent.py`: 29 checks sin API con `ScriptedModel` y `FakeClock` (cada stop_reason,
+  backoff, errores duros/recuperables/transitorios, JSON roto, tool fuera de permisos, email colado).
+- Corrida real de los 12 casos del borrador → `evals/results/fase2_handwritten_borrador.json`:
+  todos `respuesta`, 1–2 pasos, USD 0.0241 total (0.0020 promedio; CR1 0.0038 el más caro),
+  2–5 s. Respuestas con citas correctas (CR1 verificado contra el corpus). Ruta implícita coincide
+  en 9/12: ST2 (list_my_tickets no da dominio), ADV1 (NOT_FOUND no suma ruta), ADV2 (se negó sin
+  tools). Ninguna stopping rule se disparó con consultas normales: los cortes solo se ven en los
+  checks guionados. AC1 creó un ticket real → re-correr el seed después de cada corrida.

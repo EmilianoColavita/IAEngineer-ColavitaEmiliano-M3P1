@@ -21,7 +21,7 @@ class PromptTemplate(BaseModel):
 
     id: str
     version: int
-    purpose: str  # generation | judge
+    purpose: str  # agent | router | specialist | synthesis | judge
     description: str
     system: str
     user_template: str
