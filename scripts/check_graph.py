@@ -73,7 +73,7 @@ def main() -> int:
         seed(db)
 
         def ctx() -> ToolContext:
-            return ToolContext(ANA, db_path=db, search_mode="bm25")
+            return ToolContext(ANA, db_path=db, search_mode="bm25", ticket_backend="local")
 
         print("--- misma trayectoria: loop a mano vs grafo ---")
         for name, sc in scenarios.items():
@@ -119,7 +119,7 @@ def main() -> int:
         model = ScriptedModel([[("search_hr", {"query": "vacaciones"})], "Son 14 días."])
         agent = GraphAgent(model=model, checkpointer=checkpointer(cp_path), clock=FakeClock())
         try:
-            agent.run("¿cuántos días de vacaciones?", ANA, ctx=CrashOnce(ANA, db_path=db, search_mode="bm25"),
+            agent.run("¿cuántos días de vacaciones?", ANA, ctx=CrashOnce(ANA, db_path=db, search_mode="bm25", ticket_backend="local"),
                       thread_id="t-caida")
             crashed = False
         except Crash:

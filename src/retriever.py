@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ingest.chunking import Chunk
+from src import tracing
 from src.bm25 import BM25
 from src.embeddings import embed, embedding_model
 from src.vectorstore import VectorStore
@@ -62,7 +63,9 @@ class Retriever:
         self.embedding_tokens = 0  # tokens gastados embeddeando preguntas (para el costo)
 
     def embed_query(self, question: str) -> np.ndarray:
-        result = embed([question], model=self.model)
+        with tracing.observe("embedding", "embedding", model=self.model, input=question) as obs:
+            result = embed([question], model=self.model)
+            obs.update(usage_details={"input": result.tokens}, cost_details={"total": result.cost_usd})
         self.embedding_tokens += result.tokens
         return result.vectors[0]
 

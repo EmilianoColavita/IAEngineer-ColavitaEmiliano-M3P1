@@ -32,10 +32,11 @@ from __future__ import annotations
 import json
 import sys
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Callable
 
-from src import errors
+from src import errors, tracing
 from src.embeddings import embedding_model
 from src.llm import (ChatModel, LLMStep, OpenAIChatModel, ProviderError, ToolCall, Usage, call_with_backoff,
                      function_output, user_message)
@@ -48,6 +49,7 @@ DEFAULT_EMAIL = "ana.gomez@nubbix.com"
 MAX_OUTPUT_TOKENS = 800
 CLOSING_MAX_OUTPUT_TOKENS = 400
 
+NOT_RUN = ("repetida", "rechazada", "no_ejecutada")   # tool calls pedidas que no se ejecutaron
 STOP_REASONS = ("respuesta", "max_pasos", "llamada_repetida", "presupuesto", "tiempo", "error_duro")
 _MOTIVOS = {
     "max_pasos": "se alcanzó el máximo de pasos permitidos",
@@ -59,6 +61,8 @@ CLOSING = ("[Control del sistema] Se cortó la ejecución: {motivo}. No llames m
            "empleado con lo que ya averiguaste (citando los fragmentos), aclarando qué quedó pendiente.")
 ESCALATION = ("No pude completar tu consulta por un problema del sistema. La derivé a una persona de la mesa de "
               "ayuda, que va a seguir el caso con vos.")
+REJECTED = json.dumps({"error": "REJECTED_BY_USER", "message": "El empleado NO confirmó la creación del ticket: no "
+                       "se creó. No vuelvas a intentarlo; confirmale que no se creó nada."}, ensure_ascii=False)
 NOT_EXECUTED = json.dumps({"error": "NOT_EXECUTED", "message": "No se ejecutó: el sistema cortó la ejecución."})
 
 
@@ -86,7 +90,7 @@ class StopRules:
 class ToolTrace:
     name: str
     arguments: dict | str
-    kind: str                       # ok | recuperable | duro | repetida | no_ejecutada
+    kind: str                       # ok | recuperable | duro | repetida | rechazada | no_ejecutada
     error_code: str | None = None
     attempts: int = 0
     error: str | None = None
@@ -175,11 +179,11 @@ class ToolRound:
 
 
 def run_tool_calls(calls: list[ToolCall], ctx: ToolContext, allowed: set[str], seen: set[str],
-                   stop_on_repeat: bool = True) -> ToolRound:
+                   stop_on_repeat: bool = True, rejected: frozenset[str] = frozenset()) -> ToolRound:
     """Ejecuta las tool calls de un paso con triage y detección de repetidas. `seen` se actualiza.
 
     Cada call_id recibe SIEMPRE un function_call_output (aunque no se ejecute): la API rechaza un
-    historial con una llamada sin su resultado.
+    historial con una llamada sin su resultado. `rejected`: call_ids que la persona no aprobó.
     """
     rnd = ToolRound([], [])
     for call in calls:
@@ -187,6 +191,10 @@ def run_tool_calls(calls: list[ToolCall], ctx: ToolContext, allowed: set[str], s
         if rnd.stop_reason:  # ya se decidió cortar en esta vuelta: el resto no se ejecuta
             rnd.traces.append(ToolTrace(call.name, args, "no_ejecutada"))
             rnd.outputs.append(function_output(call.call_id, NOT_EXECUTED))
+            continue
+        if call.call_id in rejected:
+            rnd.traces.append(ToolTrace(call.name, args, "rechazada", "REJECTED_BY_USER", 0, None, REJECTED))
+            rnd.outputs.append(function_output(call.call_id, REJECTED))
             continue
         key = _call_key(call)
         if stop_on_repeat and key in seen:
@@ -196,11 +204,14 @@ def run_tool_calls(calls: list[ToolCall], ctx: ToolContext, allowed: set[str], s
             continue
         seen.add(key)
 
-        if call.arguments is None:  # JSON roto: recuperable, el modelo puede reintentar bien
-            outcome = errors.ToolOutcome(errors.RECOVERABLE, ToolResult.failure(
-                "INVALID_INPUT", "Los argumentos no son un JSON válido."), 0)
-        else:
-            outcome = errors.run_with_triage(lambda c=call: execute_tool(c.name, c.arguments, ctx, allowed=allowed))
+        with tracing.observe(call.name, "retriever" if call.name in SEARCH_TOOLS else "tool", input=args) as obs:
+            if call.arguments is None:  # JSON roto: recuperable, el modelo puede reintentar bien
+                outcome = errors.ToolOutcome(errors.RECOVERABLE, ToolResult.failure(
+                    "INVALID_INPUT", "Los argumentos no son un JSON válido."), 0)
+            else:
+                outcome = errors.run_with_triage(lambda c=call: execute_tool(
+                    c.name, c.arguments, ctx, allowed=allowed, call_id=c.call_id))
+            tracing.record_tool(obs, outcome)
 
         if outcome.kind == errors.HARD:
             rnd.stop_reason, rnd.error = "error_duro", f"{call.name}: {outcome.error}"
@@ -243,6 +254,16 @@ class HandwrittenAgent:
         self.clock = clock
 
     def run(self, query: str, employee_email: str = DEFAULT_EMAIL, ctx: ToolContext | None = None) -> AgentResult:
+        thread_id = uuid.uuid4().hex
+        with tracing.trace("nubbix-agente-unico", thread_id=thread_id, employee_email=employee_email, query=query,
+                           tags=["agente-unico"]) as obs:
+            result = self._run(query, employee_email, ctx)
+            result.trace_id = tracing.trace_id_for(thread_id)
+            obs.update(output=result.answer, metadata={k: v for k, v in result.to_output().items()
+                                                       if k not in ("query", "answer")})
+        return result
+
+    def _run(self, query: str, employee_email: str, ctx: ToolContext | None) -> AgentResult:
         ctx = ctx or ToolContext(employee_email)
         start = self.clock()
         usage = Usage()
@@ -295,7 +316,7 @@ class HandwrittenAgent:
         return AgentResult(
             query=query, employee_email=ctx.employee_email, answer=answer.strip(), stop_reason=stop_reason,
             steps=steps, route=_route_from(all_tools),
-            tools_used=[t.name for t in all_tools if t.kind not in ("repetida", "no_ejecutada")],
+            tools_used=[t.name for t in all_tools if t.kind not in NOT_RUN],
             llm_cost_usd=usage.cost_usd,
             embedding_cost_usd=embedding_cost(embedding_model(), ctx.embedding_tokens),
             latency_s=self.clock() - start, error=error,
@@ -335,6 +356,7 @@ def main() -> int:
         return 2
     if args.verbose:
         _print_trajectory(result)
+    tracing.flush()
     print(json.dumps(result.to_output(), ensure_ascii=False, indent=2))
     return 0
 

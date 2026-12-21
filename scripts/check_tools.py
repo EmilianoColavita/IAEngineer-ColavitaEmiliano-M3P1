@@ -36,7 +36,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "tickets.db"
         seed(db)
-        ctx = ToolContext(ANA, db_path=db, search_mode="bm25")
+        ctx = ToolContext(ANA, db_path=db, search_mode="bm25", ticket_backend="local")
 
         print("\n--- búsqueda filtrada por dominio ---")
         probes = ["días de vacaciones", "contraseña VPN", "rendición de gastos reintegro", "licencias", "#it-ops"]

@@ -82,12 +82,12 @@ especialistas en paralelo, memoria de conversación, agente escalador.
 1. Base de tickets + seed + tools de dominio (Python directo). Borrador del dataset. ✅
 2. Agente a mano: tool calling, stopping rules, triage de errores. Tests sin API. ✅
 3. Migración a LangGraph (estado tipado, checkpointer). Misma trayectoria. ✅
-4. Orquestador + especialistas (router YAML, validación, permisos mínimos, Send, síntesis).
-5. Server MCP (proceso separado) + cliente; reemplaza las tools directas. Pruebas de ataque.
-6. Human-in-the-loop con `interrupt`.
-7. Langfuse.
-8. Dataset (~35) + runner: routing, éxito e2e, pasos, costo; baseline vs grafo.
-9. README, diagrama, `docs/ai-usage.md`, prueba desde clon limpio.
+4. Orquestador + especialistas (router YAML, validación, permisos mínimos, Send, síntesis). ✅
+5. Server MCP (proceso separado) + cliente; reemplaza las tools directas. Pruebas de ataque. ✅
+6. Human-in-the-loop con `interrupt`. ✅
+7. Langfuse. ✅
+8. Dataset (~35) + runner: routing, éxito e2e, pasos, costo; baseline vs grafo. ✅
+9. README, diagrama, `docs/ai-usage.md`, prueba desde clon limpio. ✅
 
 ## Estado actual
 
@@ -167,3 +167,48 @@ Portado del M2 sin cambios: `ingest/` (chunking + ingesta), `src/` (`embeddings`
 - `scripts/demo_checkpoints.py`: consulta real + recorrido + `docs/grafo_agente.md` (Mermaid).
 - Corrida real 12 casos → `evals/results/fase3_graph_borrador.json`: 12/12 misma trayectoria que
   fase 2 (tools, pasos, stop_reason, ruta), USD 0.0240 vs 0.0241.
+
+**Fase 4 (2026-12-20):**
+- `src/prompts.py`: `render_system(**fields)` reemplaza `{campo}` (con replace, no format).
+- `src/llm.py`: `respond(..., json_schema=)` → `text.format` json_schema strict (router).
+- `src/tools.py`: `DOMAIN_TOPICS`, `DOMAIN_SEARCH`, `TICKET_TOOLS`, `specialist_tools(d)`,
+  `specialist_specs(d)` (create_ticket SIN category), `ToolContext.ticket_category` (manda sobre args).
+- `agents/graph_agent.py`: `checkpointer=SQLITE` por defecto, `None` = subgrafo (hereda el del padre);
+  `tool_specs`, `system_fields`, `ctx_factory`, `name`; `initial_state(query, email, user_text,
+  max_cost_usd)`; `guard` usa `max_cost_usd` del estado si viene (presupuesto asignado).
+- `prompts/router_v1.yaml`, `specialist_v1.yaml` ({domain},{topics},{search_tool}; user con {task}),
+  `synthesis_v1.yaml`.
+- `src/router.py`: `ROUTE_SCHEMA` (domains, action none|create_ticket|ticket_status, tasks
+  [{domain,task}], reason), `validate_route` (descarta dominios, dedup, estado/creación sin dominio →
+  IT, task faltante → consulta, acción desconocida → none, `notes`), `Router.route` (1 reintento con
+  feedback; `RouterError(steps)` con las llamadas pagadas). La validación corre dentro del nodo router.
+- `agents/orchestrator.py`: `DeskState` (`results` con operator.add), nodos router → (Send por
+  dominio) specialist → synthesize / out_of_scope / END si error. Especialistas = GraphAgent subgrafo
+  (max_steps 5). Presupuesto USD 0.03: router primero, resto / n especialistas; síntesis solo si >1
+  y si queda presupuesto (si no, concatena y `stop_reason="presupuesto"`). `stop_reason` agregado =
+  primer no-respuesta de los especialistas; `fuera_de_alcance` sin especialista. `DeskResult`
+  (`to_output` con route, action, agents; steps = router + especialistas + síntesis). CLI
+  `python -m agents.orchestrator "q" [--email] [-v]`. Diagrama en `docs/grafo_orquestador.md`.
+- `scripts/check_orchestrator.py`: 31 checks sin API (validación, reintento, caminos, paralelo
+  `specialist×2`, permisos HR, categoría forzada, presupuesto especialista y síntesis, router roto).
+- Real 12 casos: router solo 12/12 ruta, 11/12 acción (ADV2: router dice create_ticket — el empleado
+  SÍ pidió un ticket; el especialista lo rechazó bien → revisar etiqueta en fase 8), USD 0.00077 por
+  consulta. End-to-end → `evals/results/fase4_orchestrator_borrador.json`: USD 0.0314 vs 0.0241
+  baseline (x1.30), latencia media 3.8 s vs 2.9 s; CR1 USD 0.0069 vs 0.0038 (síntesis), IT y Finance
+  en paralelo (3.6 s y 3.5 s). OOS1 más barato (0.0006 vs 0.0009). ST2 ya sin cita inventada.
+
+**Fases 5 a 9 (2026-12-20), hechas en una sola sesión a pedido mío:**
+- Fase 5: `mcp_server/server.py` (create_ticket, get_ticket_status, list_my_tickets; identidad por env, errores
+  tipados, MAX_CREATES=5, auditoría), `src/mcp_client.py` (un proceso por empleado y base; relanza si muere),
+  columna `idempotency_key` (= call_id del modelo). Las specs siguen fijas en `src/tools.py`; `check_mcp`
+  verifica que coincidan con las del server.
+- Fase 6: nodo `approval` con `interrupt()` en `graph_agent.py`; `Orchestrator.run/resume/run_with`; CLI
+  `--approve`, `--reject`, `--resume`. `check_hitl`.
+- Fase 7: `src/tracing.py` (Langfuse 5 + archivo local por traza; trace_id sale del thread_id). `check_tracing`.
+- Fase 8: `evals/dataset.jsonl` (39), `evals/holdout.jsonl` (10, NO ajustar mirándolo), `evals/runner.py`, juez
+  `gpt-6-luna`. Falla CR6 (dos tickets) → `ticket_domain` en el router y `create_ticket` solo para ese
+  especialista (`specialist_tools(d, can_create)`); prompts `router_v2`, `specialist_v2`, `synthesis_v2`.
+  Final: multi 97%/95% routing y 100%/95% éxito, USD 0.0029; agente único 82% y 95%, USD 0.0020; control 70%.
+- Fase 9: README, `docs/ai-usage.md`, `scripts/demo_traces.py` → `docs/trazas/`.
+- Pendiente mío: claves de Langfuse + `python -m scripts.demo_traces`, y revisar las etiquetas del dataset.
+- Mejora pendiente: pasarle la acción del router al especialista (caso H8).

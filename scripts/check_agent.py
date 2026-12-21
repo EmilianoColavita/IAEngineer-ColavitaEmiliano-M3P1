@@ -8,6 +8,7 @@ Uso, desde la raíz del repo:
     python -m scripts.check_agent
 """
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -19,6 +20,7 @@ from src.llm import ChatModel, LLMStep, ProviderError, RetryableError, ToolCall
 from src.tools import ToolContext
 
 _fallas = 0
+os.environ["NUBBIX_TRACING"] = "off"   # los guiones no generan trazas (vale para todo check que importe esto)
 llm._sleep = lambda s: None  # el backoff no espera de verdad
 llm._log = lambda m: None    # los 429/503 son simulados: no ensuciar la salida con avisos
 
@@ -49,8 +51,10 @@ class ScriptedModel(ChatModel):
         self.script, self.calls = list(script), []
         self.tokens_in, self.tokens_out, self.clock, self.seconds = tokens_in, tokens_out, clock, seconds
 
-    def respond(self, instructions, input_items, tools, *, max_output_tokens, tool_choice="auto"):
-        self.calls.append({"items": list(input_items), "tool_choice": tool_choice, "n_tools": len(tools)})
+    def respond(self, instructions, input_items, tools, *, max_output_tokens, tool_choice="auto", json_schema=None):
+        self.calls.append({"items": list(input_items), "tool_choice": tool_choice, "n_tools": len(tools),
+                           "instructions": instructions, "tools": [t["name"] for t in tools],
+                           "json_schema": json_schema})
         if self.clock:
             self.clock.t += self.seconds
         if tool_choice == "none":  # llamada de cierre: siempre texto
@@ -83,7 +87,7 @@ def main() -> int:
         seed(db)
 
         def ctx() -> ToolContext:
-            return ToolContext(ANA, db_path=db, search_mode="bm25")
+            return ToolContext(ANA, db_path=db, search_mode="bm25", ticket_backend="local")
 
         def run(script, rules=None, context=None, **model_kw):
             model = ScriptedModel(script, **model_kw)
@@ -168,7 +172,7 @@ def main() -> int:
                     raise TimeoutError("embeddings lentos")
                 return super().retriever(domain)
 
-        r, _ = run([[("search_it", {"query": "vpn"})], "ok"], context=FlakyCtx(ANA, db_path=db, search_mode="bm25"))
+        r, _ = run([[("search_it", {"query": "vpn"})], "ok"], context=FlakyCtx(ANA, db_path=db, search_mode="bm25", ticket_backend="local"))
         t = r.steps[0].tool_calls[0]
         check(r.stop_reason == "respuesta" and t.kind == "ok" and t.attempts == 2,
               "timeout transitorio en una tool → reintenta y sigue")
@@ -178,7 +182,7 @@ def main() -> int:
                 raise RuntimeError("índice corrupto")
 
         r, m = run([[("search_it", {"query": "vpn"}), ("get_ticket_status", {"ticket_id": "TICK-A1B2C3"})]],
-                   context=BrokenCtx(ANA, db_path=db, search_mode="bm25"))
+                   context=BrokenCtx(ANA, db_path=db, search_mode="bm25", ticket_backend="local"))
         check(r.stop_reason == "error_duro" and r.answer == ESCALATION and "índice corrupto" in r.error,
               "error duro en una tool → corta con derivación")
         check([t.kind for t in r.steps[0].tool_calls] == ["duro", "no_ejecutada"] and len(m.calls) == 1,

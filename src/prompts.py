@@ -27,11 +27,17 @@ class PromptTemplate(BaseModel):
     user_template: str
     refusal_message: str | None = None  # solo generación: el texto exacto del rechazo honesto
 
-    def render_system(self) -> str:
-        # Solo se formatea si hay algo que insertar: los jueces muestran JSON con llaves literales.
-        if self.refusal_message is None:
-            return self.system
-        return self.system.replace("{refusal_message}", self.refusal_message)
+    def render_system(self, **fields: str) -> str:
+        """Reemplaza `{campo}` por su valor (ej. `domain` en el prompt de especialista).
+
+        Con `replace` y no con `.format`: los prompts pueden mostrar JSON con llaves literales.
+        """
+        text = self.system
+        if self.refusal_message is not None:
+            text = text.replace("{refusal_message}", self.refusal_message)
+        for key, value in fields.items():
+            text = text.replace("{" + key + "}", value)
+        return text
 
     def render_user(self, **fields: str) -> str:
         return self.user_template.format(**fields)

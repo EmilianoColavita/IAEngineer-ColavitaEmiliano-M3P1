@@ -9,6 +9,7 @@ from __future__ import annotations
 LLM_PRICES_PER_1M: dict[str, tuple[float, float, float]] = {
     "gpt-5.4-mini": (0.75, 0.075, 4.50),
     "gpt-5.4-nano": (0.20, 0.02, 1.25),
+    "gpt-6-luna": (0.10, 0.01, 0.50),       # juez de los evals
 }
 EMBEDDING_PRICES_PER_1M: dict[str, float] = {"text-embedding-3-small": 0.02}
 

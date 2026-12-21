@@ -11,8 +11,11 @@ Reglas:
 - Errores tipados: `InvalidInput` (el pedido está mal formado) ≠ `TicketNotFound` (está bien formado
   pero no hay nada) ≠ cualquier otra excepción (falló el sistema).
 
-Esquema: el de referencia del enunciado + `created_at` y `updated_at` (ISO 8601, UTC), para poder
-responder "desde cuándo" y ordenar los tickets de un empleado.
+Esquema: el de referencia del enunciado + tres columnas:
+- `created_at` y `updated_at` (ISO 8601, UTC): responder "desde cuándo" y ordenar los tickets.
+- `idempotency_key` (única por empleado): crear un ticket NO se puede repetir gratis. Si el pedido se
+  reintenta (timeout, caída del proceso antes del checkpoint), la misma clave devuelve el ticket ya
+  creado en vez de crear otro.
 """
 from __future__ import annotations
 
@@ -44,10 +47,15 @@ CREATE TABLE IF NOT EXISTS tickets (
     description    TEXT NOT NULL,
     status         TEXT NOT NULL,      -- OPEN, IN_PROGRESS, CLOSED
     created_at     TEXT NOT NULL,      -- extensión: ISO 8601 UTC
-    updated_at     TEXT NOT NULL       -- extensión: ISO 8601 UTC
+    updated_at     TEXT NOT NULL,      -- extensión: ISO 8601 UTC
+    idempotency_key TEXT               -- extensión: clave del pedido de creación (NULL en el seed)
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_email ON tickets (employee_email);
 """
+KEY_INDEX = ("CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_idempotency "
+             "ON tickets (employee_email, idempotency_key)")   # los NULL no chocan entre sí
+KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+COLUMNS = "ticket_id, employee_email, category, description, status, created_at, updated_at"
 
 
 class TicketError(Exception):
@@ -118,6 +126,14 @@ def normalize_description(description: object) -> str:
     return text
 
 
+def normalize_key(key: object) -> str | None:
+    if key is None:
+        return None
+    if not isinstance(key, str) or not KEY_RE.match(key):
+        raise InvalidInput("Clave de idempotencia inválida (8 a 128 letras, números, '_' o '-').")
+    return key
+
+
 # --- acceso a la base --------------------------------------------------------------------------
 
 def _now() -> str:
@@ -130,6 +146,9 @@ def connect(path: Path = DB_PATH) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    if "idempotency_key" not in {r["name"] for r in conn.execute("PRAGMA table_info(tickets)")}:
+        conn.execute("ALTER TABLE tickets ADD COLUMN idempotency_key TEXT")  # base creada antes de la fase 5
+    conn.execute(KEY_INDEX)
     return conn
 
 
@@ -146,19 +165,40 @@ def new_ticket_id(conn: sqlite3.Connection) -> str:
     raise RuntimeError("No se pudo generar un id de ticket único")
 
 
+def find_by_key(employee_email: str, idempotency_key: str | None, *, path: Path = DB_PATH) -> Ticket | None:
+    """El ticket que ese empleado creó con esa clave, si existe."""
+    key = normalize_key(idempotency_key)
+    if key is None:
+        return None
+    with closing(connect(path)) as conn:
+        row = conn.execute(f"SELECT {COLUMNS} FROM tickets WHERE employee_email = ? AND idempotency_key = ?",
+                           (normalize_email(employee_email), key)).fetchone()
+    return _row_to_ticket(row) if row else None
+
+
 def create_ticket(employee_email: str, category: str, description: str, *,
-                  path: Path = DB_PATH) -> Ticket:
+                  idempotency_key: str | None = None, path: Path = DB_PATH) -> Ticket:
+    """Crea el ticket. Con una `idempotency_key` ya usada por el empleado, devuelve el existente."""
     email = normalize_email(employee_email)
     cat = normalize_category(category)
     desc = normalize_description(description)
+    key = normalize_key(idempotency_key)
     with closing(connect(path)) as conn, conn:  # el segundo `conn` hace commit (o rollback)
+        conn.execute("BEGIN IMMEDIATE")  # buscar la clave e insertar es UNA operación, aunque haya concurrencia
+        if key is not None:
+            row = conn.execute(f"SELECT {COLUMNS} FROM tickets WHERE employee_email = ? AND idempotency_key = ?",
+                               (email, key)).fetchone()
+            if row is not None:
+                existing = _row_to_ticket(row)
+                if (existing.category, existing.description) != (cat, desc):
+                    raise InvalidInput("Esa clave de idempotencia ya se usó para otro ticket.")
+                return existing
         now = _now()
         ticket = Ticket(new_ticket_id(conn), email, cat, desc, "OPEN", now, now)
         conn.execute(
-            "INSERT INTO tickets (ticket_id, employee_email, category, description, status, created_at,"
-            " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT INTO tickets ({COLUMNS}, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (ticket.ticket_id, ticket.employee_email, ticket.category, ticket.description, ticket.status,
-             ticket.created_at, ticket.updated_at),
+             ticket.created_at, ticket.updated_at, key),
         )
     return ticket
 
@@ -169,7 +209,7 @@ def get_ticket(ticket_id: str, employee_email: str, *, path: Path = DB_PATH) -> 
     email = normalize_email(employee_email)
     with closing(connect(path)) as conn:
         row = conn.execute(
-            "SELECT * FROM tickets WHERE ticket_id = ? AND employee_email = ?", (tid, email)
+            f"SELECT {COLUMNS} FROM tickets WHERE ticket_id = ? AND employee_email = ?", (tid, email)
         ).fetchone()
     if row is None:
         raise TicketNotFound(f"No encontré el ticket {tid} entre los tickets de {email}.")
@@ -182,7 +222,7 @@ def list_tickets(employee_email: str, *, limit: int = 10, path: Path = DB_PATH) 
     limit = max(1, min(int(limit), 50))
     with closing(connect(path)) as conn:
         rows = conn.execute(
-            "SELECT * FROM tickets WHERE employee_email = ? ORDER BY created_at DESC, ticket_id LIMIT ?",
+            f"SELECT {COLUMNS} FROM tickets WHERE employee_email = ? ORDER BY created_at DESC, ticket_id LIMIT ?",
             (email, limit),
         ).fetchall()
     return [_row_to_ticket(r) for r in rows]

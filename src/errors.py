@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from src import llm
+from src.mcp_client import McpUnavailable
 from src.tools import ToolResult
 
 TOOL_RETRIES = 2
@@ -42,6 +43,8 @@ def classify(exc: BaseException) -> str:
         return HARD if getattr(exc, "code", None) == "insufficient_quota" else TRANSIENT
     if isinstance(exc, (openai.APIConnectionError, openai.InternalServerError, TimeoutError, ConnectionError)):
         return TRANSIENT
+    if isinstance(exc, McpUnavailable):  # el server MCP no respondió o se cayó: el reintento lo relanza.
+        return TRANSIENT                 # Reintentar create_ticket es seguro por la clave de idempotencia.
     if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc).lower():
         return TRANSIENT
     return HARD  # por defecto: lo desconocido NO se reintenta a ciegas

@@ -13,6 +13,10 @@ data/index/
 data/*.db
 data/*.db-*
 
+# Auditoría del server MCP y trazas locales: tienen consultas y tickets
+data/mcp_audit.jsonl
+data/traces/
+
 # Enunciado del curso (queda fuera del repo)
 M3P1.md
 

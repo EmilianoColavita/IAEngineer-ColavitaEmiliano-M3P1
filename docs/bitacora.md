@@ -105,3 +105,99 @@ estado guardado después de cada paso.
   agentes, y con la API real los 12 casos del borrador hicieron la misma trayectoria (mismas tools,
   mismos pasos, mismo motivo de corte) con el mismo costo (USD 0.0240 contra 0.0241).
 - **Diagrama.** `python -m scripts.demo_checkpoints` dibuja el grafo en `docs/grafo_agente.md`.
+
+## Fase 4 — Orquestador y especialistas (multi-agente)
+
+**Objetivo:** en vez de un agente que hace todo, un router que decide a quién derivar y tres
+especialistas (HR, IT, Finance), cada uno solo con lo que necesita.
+
+- **El router.** Cuando llega una consulta, primero se hace una sola llamada al modelo que NO le
+  responde al empleado: devuelve un JSON con qué áreas tienen que intervenir (`domains`), si se pide
+  una acción sobre tickets (`action`: crear o consultar estado) y qué parte de la consulta le toca a
+  cada área (`tasks`). Su prompt (`prompts/router_v1.yaml`) está separado de los prompts de respuesta.
+- **El código valida al router.** Antes de usar esa decisión, el código la revisa: si aparece un área
+  que no existe se descarta, si es una consulta de estado de ticket sin área va a IT, si el JSON viene
+  roto se reintenta una vez y, si sigue roto, se deriva a una persona. Un router que se equivoca nunca
+  rompe el sistema ni termina en un agente con todos los permisos.
+- **Especialistas con permisos mínimos.** Cada especialista es el grafo de la fase 3 con su propio
+  prompt y solo 4 tools: SU búsqueda y las de tickets. Además, su `create_ticket` no tiene el campo
+  categoría: la pone el código. Así el especialista de HR no puede buscar en Finance ni abrir un
+  ticket de Finance, aunque el modelo lo intente (está probado).
+- **En paralelo.** Si la consulta toca dos áreas (ej. robo de notebook en un viaje: IT + Finance), el
+  router manda la consulta a los dos especialistas a la vez con `Send`. En la prueba real cada uno
+  tardó ~3.5 s y corrieron juntos, en vez de uno detrás del otro.
+- **Síntesis.** Si respondió más de un especialista, una llamada más une las respuestas en una sola,
+  manteniendo las citas. Si respondió uno solo, su respuesta pasa directo (no se paga una síntesis
+  que no sintetiza nada).
+- **Fuera de alcance sin gastar.** Si el router dice que no es de ninguna área (ej. "¿me recomendás
+  un restaurante?"), se responde con un mensaje fijo, sin llamar a ningún especialista.
+- **Presupuesto por consulta.** USD 0.03 en total: primero se paga el router y lo que queda se reparte
+  entre los especialistas, que cortan solos si se pasan. Si al final no queda plata para la síntesis,
+  las respuestas se juntan sin llamar al modelo y la salida dice `stop_reason: "presupuesto"`.
+- **Resultado real (12 casos).** El router acertó la ruta en 12 de 12 (el agente único, en 9 de 12)
+  y cuesta USD 0.0008 por consulta. El sistema completo cuesta un 30% más que el agente único
+  (USD 0.0314 contra 0.0241) y tarda ~0.9 s más en promedio, por la llamada extra del router.
+
+## Fase 5 — El server MCP de tickets
+
+**Objetivo:** que la base de tickets viva detrás de un programa aparte, que valida todo lo que le piden.
+
+- **Un proceso separado.** Cuando un especialista quiere crear o consultar un ticket, ya no toca la base:
+  le manda el pedido a `mcp_server/server.py`, que corre como otro programa y habla el protocolo MCP. Así
+  cualquier otra aplicación podría usar los mismos tickets sin copiar nuestro código.
+- **La identidad no se puede pedir.** El server sabe quién es el empleado porque se lo dice quien lo
+  arranca. Si alguien manda `employee_email` como argumento, lo rechaza. Encontramos que la librería
+  ignoraba esos argumentos sin avisar, así que agregamos el control.
+- **Errores con nombre.** "No encontrado" es distinto de "falló el sistema". Según el nombre, el agente
+  corrige el dato, reintenta o deriva a una persona.
+- **Reintentar no duplica.** Cada pedido lleva una clave. Si el server crea el ticket y se cae antes de
+  contestar, el reintento usa la misma clave y recibe el ticket que ya existía. Esto corrige algo que en la
+  fase 3 habíamos dado por resuelto y no lo estaba.
+- **Prueba.** `check_mcp` manda 12 pedidos maliciosos o mal formados y simula tres caídas.
+
+## Fase 6 — Pedir permiso antes de crear un ticket
+
+**Objetivo:** que ninguna acción que modifica datos se haga sin un "sí" de la persona.
+
+- **La pausa.** Cuando el agente quiere crear un ticket, el grafo llega al nodo `approval` y se detiene
+  con `interrupt()`. Muestra qué ticket va a crear y espera. El estado queda guardado, así que se puede
+  contestar más tarde y hasta desde otro programa.
+- **Si dice que sí**, sigue desde ahí y crea el ticket. **Si dice que no**, el agente se entera, no lo crea y
+  se lo explica al empleado. No insiste: si vuelve a intentarlo, el código lo frena sin preguntar otra vez.
+- **La espera no cuenta** contra el límite de 60 segundos.
+- **Prueba.** `check_hitl`, más una aprobación y un rechazo reales en `docs/trazas/`.
+
+## Fase 7 — Trazas
+
+**Objetivo:** poder reconstruir cualquier consulta de punta a punta.
+
+- **Un árbol por consulta.** Cada paso (router, especialista, llamada al modelo, búsqueda, ticket) queda
+  anotado con lo que recibió, lo que devolvió, cuánto tardó y cuánto costó.
+- **Dos destinos.** Siempre se guarda un archivo en `data/traces/`. Si en `.env` están las claves de
+  Langfuse, además se sube. Así el proyecto se puede auditar aunque quien lo corrija no tenga cuenta.
+- **La pausa no corta la traza.** Una consulta que se pausa y se retoma queda en la misma traza.
+- **Privacidad.** En lugar del email se guarda un código.
+
+## Fase 8 — Evaluar el recorrido
+
+**Objetivo:** saber con números si el sistema funciona y, cuando falla, quién falló.
+
+- **Dataset.** 39 consultas con su ruta esperada, las herramientas que tiene que usar, las que no puede usar
+  y cuántos tickets nuevos tienen que quedar.
+- **Dos notas separadas.** Una para el router (¿eligió bien el área?) y otra para el resultado final. La
+  segunda exige cinco cosas a la vez, y una es abrir la base y contar los tickets.
+- **Lo que encontramos.** Con "creame un ticket por la pantalla y decime cómo justifico una ausencia", el
+  sistema creaba **dos** tickets: uno IT y otro HR. La respuesta sonaba bien; solo se vio al contar en la
+  base. Ahora el router designa quién crea el ticket y los demás no reciben esa herramienta.
+- **El control.** Escribimos 10 preguntas nuevas antes de arreglar nada y no las usamos para ajustar. Ahí el
+  éxito es 70%, contra 95–100% en el dataset. Es la señal más honesta de cómo andaría con consultas nuevas.
+- **Contra el agente único.** Aciertan casi lo mismo, y el único es más barato y rápido. El grafo gana en
+  saber a qué área fue cada consulta, en rechazar lo que no corresponde y en límites puestos por código.
+
+## Fase 9 — Documentación y entrega
+
+- **README** con setup, diagrama, decisiones, resultados y limitaciones; **`docs/ai-usage.md`** con el uso de IA.
+- **Trazas de demostración.** `python -m scripts.demo_traces` corre 9 consultas reales y las exporta.
+- **Prueba desde cero.** Se copió a una carpeta nueva solo lo que va al repo, se instalaron las
+  dependencias y se corrieron el seed y los checks sin API. Así vimos que los checks necesitan la ingesta y
+  lo aclaramos en el README. La ingesta y las consultas reales no se repitieron ahí, porque necesitan la API key.

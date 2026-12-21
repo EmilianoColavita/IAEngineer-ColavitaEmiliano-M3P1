@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from src import tracing
 from src.pricing import llm_cost
 
 DEFAULT_MODEL = "gpt-5.4-mini"
@@ -93,8 +94,11 @@ class ChatModel(ABC):
 
     @abstractmethod
     def respond(self, instructions: str, input_items: list[dict], tools: list[dict], *,
-                max_output_tokens: int, tool_choice: str = "auto") -> LLMStep:
+                max_output_tokens: int, tool_choice: str = "auto", json_schema: dict | None = None) -> LLMStep:
         """Una llamada. `tool_choice="none"`: el modelo no puede pedir tools (llamada de cierre).
+
+        `json_schema` ({"name", "schema"}): salida estructurada estricta (la usa el router): la API
+        garantiza un JSON con esa forma en `LLMStep.text`.
 
         Lanza RetryableError ante fallas transitorias y ProviderError ante el resto.
         """
@@ -108,23 +112,32 @@ def _retry_after(headers) -> float | None:
 
 
 class OpenAIChatModel(ChatModel):
-    def __init__(self, model: str | None = None):
+    def __init__(self, model: str | None = None, reasoning_effort: str | None = None):
+        """`reasoning_effort`: para modelos que razonan y no aceptan `temperature` (el juez, gpt-6-luna)."""
         from openai import OpenAI
 
         if not os.getenv("OPENAI_API_KEY"):
             raise ProviderError("Falta OPENAI_API_KEY en el .env")
         self.model = model or os.getenv("OPENAI_MODEL", DEFAULT_MODEL)
         # max_retries=0: un solo backoff, explícito y medido (el de call_with_backoff).
+        self.reasoning_effort = reasoning_effort
         self._client = OpenAI(max_retries=0, timeout=REQUEST_TIMEOUT_S)
 
-    def respond(self, instructions, input_items, tools, *, max_output_tokens, tool_choice="auto") -> LLMStep:
+    def respond(self, instructions, input_items, tools, *, max_output_tokens, tool_choice="auto",
+                json_schema=None) -> LLMStep:
         import openai
 
         kwargs: dict = {"model": self.model, "instructions": instructions, "input": input_items,
-                        "max_output_tokens": max_output_tokens, "temperature": TEMPERATURE}
+                        "max_output_tokens": max_output_tokens}
+        if self.reasoning_effort:
+            kwargs["reasoning"] = {"effort": self.reasoning_effort}
+        else:
+            kwargs["temperature"] = TEMPERATURE
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice
+        if json_schema is not None:
+            kwargs["text"] = {"format": {"type": "json_schema", "strict": True, **json_schema}}
         t0 = time.perf_counter()
         try:
             response = self._client.responses.create(**kwargs)
@@ -168,7 +181,19 @@ def backoff_delay(retry_number: int, retry_after: float | None = None) -> float:
 
 def call_with_backoff(model: ChatModel, instructions: str, input_items: list[dict], tools: list[dict],
                       **kwargs) -> LLMStep:
-    """Llama al modelo; ante errores transitorios espera y reintenta. ProviderError se propaga."""
+    """Llama al modelo; ante errores transitorios espera y reintenta. ProviderError se propaga.
+
+    Es el único punto por el que pasan TODAS las llamadas al LLM: por eso se trazan acá.
+    """
+    with tracing.observe("llm", "generation", model=model.model,
+                         input={"instructions": instructions, "items": input_items}) as obs:
+        step = _call_with_backoff(model, instructions, input_items, tools, **kwargs)
+        tracing.record_llm(obs, step)
+        return step
+
+
+def _call_with_backoff(model: ChatModel, instructions: str, input_items: list[dict], tools: list[dict],
+                       **kwargs) -> LLMStep:
     for retry_number in range(MAX_API_RETRIES + 1):
         try:
             step = model.respond(instructions, input_items, tools, **kwargs)
